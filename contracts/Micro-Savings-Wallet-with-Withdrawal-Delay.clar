@@ -18,6 +18,19 @@
 (define-data-var total-wallets uint u0)
 (define-data-var emergency-fund uint u0)
 
+(define-constant MILESTONE-10-PERCENT u10)
+(define-constant MILESTONE-25-PERCENT u25)
+(define-constant MILESTONE-50-PERCENT u50)
+(define-constant MILESTONE-75-PERCENT u75)
+(define-constant MILESTONE-100-PERCENT u100)
+
+(define-constant MILESTONE-REWARD-RATE u2)
+(define-constant ERR-MILESTONE-CLAIMED (err u109))
+(define-constant ERR-MILESTONE-NOT-REACHED (err u110))
+(define-constant ERR-INSUFFICIENT-REWARD-POOL (err u111))
+
+(define-data-var milestone-reward-pool uint u0)
+
 (define-map wallets
   { owner: principal }
   {
@@ -304,4 +317,106 @@
                        u0)
     }
   )
+)
+
+
+
+(define-map user-milestones
+  { owner: principal }
+  {
+    milestone-10-claimed: bool,
+    milestone-25-claimed: bool,
+    milestone-50-claimed: bool,
+    milestone-75-claimed: bool,
+    milestone-100-claimed: bool,
+    total-rewards-earned: uint
+  }
+)
+
+(define-private (get-milestone-info (owner principal))
+  (default-to
+    {
+      milestone-10-claimed: false,
+      milestone-25-claimed: false,
+      milestone-50-claimed: false,
+      milestone-75-claimed: false,
+      milestone-100-claimed: false,
+      total-rewards-earned: u0
+    }
+    (map-get? user-milestones { owner: owner })
+  )
+)
+
+(define-private (calculate-milestone-reward (goal-amount uint))
+  (/ (* goal-amount MILESTONE-REWARD-RATE) u100)
+)
+
+(define-private (fund-milestone-pool (amount uint))
+  (var-set milestone-reward-pool (+ (var-get milestone-reward-pool) amount))
+)
+
+(define-public (claim-milestone-reward (milestone-percent uint))
+  (let (
+    (wallet (get-wallet-info tx-sender))
+    (milestones (get-milestone-info tx-sender))
+    (current-progress (if (> (get goal-amount wallet) u0)
+                        (/ (* (get balance wallet) u100) (get goal-amount wallet))
+                        u0))
+    (reward-amount (calculate-milestone-reward (get goal-amount wallet)))
+  )
+    (asserts! (> (get goal-amount wallet) u0) ERR-NOT-FOUND)
+    (asserts! (>= current-progress milestone-percent) ERR-MILESTONE-NOT-REACHED)
+    (asserts! (>= (var-get milestone-reward-pool) reward-amount) ERR-INSUFFICIENT-REWARD-POOL)
+    
+    (asserts! (if (is-eq milestone-percent MILESTONE-10-PERCENT)
+                (not (get milestone-10-claimed milestones))
+                (if (is-eq milestone-percent MILESTONE-25-PERCENT)
+                  (not (get milestone-25-claimed milestones))
+                  (if (is-eq milestone-percent MILESTONE-50-PERCENT)
+                    (not (get milestone-50-claimed milestones))
+                    (if (is-eq milestone-percent MILESTONE-75-PERCENT)
+                      (not (get milestone-75-claimed milestones))
+                      (not (get milestone-100-claimed milestones)))))) ERR-MILESTONE-CLAIMED)
+    
+    (try! (as-contract (stx-transfer? reward-amount tx-sender tx-sender)))
+    
+    (map-set user-milestones
+      { owner: tx-sender }
+      (merge milestones
+        {
+          milestone-10-claimed: (if (is-eq milestone-percent MILESTONE-10-PERCENT) true (get milestone-10-claimed milestones)),
+          milestone-25-claimed: (if (is-eq milestone-percent MILESTONE-25-PERCENT) true (get milestone-25-claimed milestones)),
+          milestone-50-claimed: (if (is-eq milestone-percent MILESTONE-50-PERCENT) true (get milestone-50-claimed milestones)),
+          milestone-75-claimed: (if (is-eq milestone-percent MILESTONE-75-PERCENT) true (get milestone-75-claimed milestones)),
+          milestone-100-claimed: (if (is-eq milestone-percent MILESTONE-100-PERCENT) true (get milestone-100-claimed milestones)),
+          total-rewards-earned: (+ (get total-rewards-earned milestones) reward-amount)
+        }))
+    
+    (var-set milestone-reward-pool (- (var-get milestone-reward-pool) reward-amount))
+    (ok reward-amount)
+  )
+)
+
+(define-read-only (get-milestone-status (owner principal))
+  (let (
+    (wallet (get-wallet-info owner))
+    (milestones (get-milestone-info owner))
+    (current-progress (if (> (get goal-amount wallet) u0)
+                        (/ (* (get balance wallet) u100) (get goal-amount wallet))
+                        u0))
+  )
+    {
+      current-progress: current-progress,
+      milestone-10-available: (and (>= current-progress MILESTONE-10-PERCENT) (not (get milestone-10-claimed milestones))),
+      milestone-25-available: (and (>= current-progress MILESTONE-25-PERCENT) (not (get milestone-25-claimed milestones))),
+      milestone-50-available: (and (>= current-progress MILESTONE-50-PERCENT) (not (get milestone-50-claimed milestones))),
+      milestone-75-available: (and (>= current-progress MILESTONE-75-PERCENT) (not (get milestone-75-claimed milestones))),
+      milestone-100-available: (and (>= current-progress MILESTONE-100-PERCENT) (not (get milestone-100-claimed milestones))),
+      milestones-claimed: milestones
+    }
+  )
+)
+
+(define-read-only (get-milestone-reward-pool)
+  (var-get milestone-reward-pool)
 )
