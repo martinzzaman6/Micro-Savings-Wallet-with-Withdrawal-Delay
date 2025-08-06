@@ -14,6 +14,11 @@
 (define-constant EMERGENCY-PENALTY-RATE u10)
 (define-constant MIN-DEPOSIT-AMOUNT u1000000)
 
+(define-constant STREAK-WINDOW u1440)
+(define-constant MIN-STREAK-AMOUNT u500000)
+(define-constant MAX-STREAK-MULTIPLIER u300)
+(define-constant ERR-STREAK-BROKEN (err u112))
+
 (define-data-var contract-balance uint u0)
 (define-data-var total-wallets uint u0)
 (define-data-var emergency-fund uint u0)
@@ -419,4 +424,102 @@
 
 (define-read-only (get-milestone-reward-pool)
   (var-get milestone-reward-pool)
+)
+
+
+(define-map user-streaks
+  { owner: principal }
+  {
+    current-streak: uint,
+    longest-streak: uint,
+    last-deposit-period: uint,
+    streak-start-block: uint,
+    total-streak-deposits: uint
+  }
+)
+
+(define-private (get-streak-info (owner principal))
+  (default-to
+    {
+      current-streak: u0,
+      longest-streak: u0,
+      last-deposit-period: u0,
+      streak-start-block: u0,
+      total-streak-deposits: u0
+    }
+    (map-get? user-streaks { owner: owner })
+  )
+)
+
+(define-private (get-current-period (current-block uint))
+  (/ current-block STREAK-WINDOW)
+)
+
+(define-private (calculate-streak-multiplier (streak-count uint))
+  (let ((multiplier (+ u100 (* streak-count u10))))
+    (if (> multiplier MAX-STREAK-MULTIPLIER) MAX-STREAK-MULTIPLIER multiplier)
+  )
+)
+
+(define-private (update-streak (owner principal) (deposit-amount uint) (current-block uint))
+  (let (
+    (streak-info (get-streak-info owner))
+    (current-period (get-current-period current-block))
+    (last-period (get last-deposit-period streak-info))
+    (is-consecutive (is-eq current-period (+ last-period u1)))
+    (is-same-period (is-eq current-period last-period))
+    (meets-minimum (>= deposit-amount MIN-STREAK-AMOUNT))
+  )
+    (if meets-minimum
+      (if (or is-consecutive is-same-period)
+        (let ((new-streak (if is-same-period 
+                            (get current-streak streak-info)
+                            (+ (get current-streak streak-info) u1))))
+          (map-set user-streaks
+            { owner: owner }
+            {
+              current-streak: new-streak,
+              longest-streak: (if (> new-streak (get longest-streak streak-info))
+                               new-streak
+                               (get longest-streak streak-info)),
+              last-deposit-period: current-period,
+              streak-start-block: (if (is-eq (get current-streak streak-info) u0)
+                                   current-block
+                                   (get streak-start-block streak-info)),
+              total-streak-deposits: (+ (get total-streak-deposits streak-info) deposit-amount)
+            }
+          )
+        )
+        (map-set user-streaks
+          { owner: owner }
+          {
+            current-streak: u1,
+            longest-streak: (get longest-streak streak-info),
+            last-deposit-period: current-period,
+            streak-start-block: current-block,
+            total-streak-deposits: deposit-amount
+          }
+        )
+      )
+      true
+    )
+  )
+)
+
+(define-read-only (get-streak-status (owner principal))
+  (let (
+    (streak-info (get-streak-info owner))
+    (current-period (get-current-period stacks-block-height))
+    (last-period (get last-deposit-period streak-info))
+    (periods-since-last (- current-period last-period))
+  )
+    {
+      current-streak: (get current-streak streak-info),
+      longest-streak: (get longest-streak streak-info),
+      streak-multiplier: (calculate-streak-multiplier (get current-streak streak-info)),
+      is-active: (<= periods-since-last u1),
+      periods-until-break: (if (<= periods-since-last u1) u0 u0),
+      total-streak-value: (get total-streak-deposits streak-info)
+    }
+  )
 )
