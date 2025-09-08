@@ -34,6 +34,17 @@
 (define-constant ERR-MILESTONE-NOT-REACHED (err u110))
 (define-constant ERR-INSUFFICIENT-REWARD-POOL (err u111))
 
+(define-constant CHALLENGE-REWARD-RATE u5)
+(define-constant ERR-CHALLENGE-NOT-FOUND (err u113))
+(define-constant ERR-CHALLENGE-ALREADY-JOINED (err u114))
+(define-constant ERR-CHALLENGE-NOT-JOINED (err u115))
+(define-constant ERR-CHALLENGE-NOT-COMPLETED (err u116))
+(define-constant ERR-CHALLENGE-EXPIRED (err u117))
+(define-constant ERR-INSUFFICIENT-CHALLENGE-POOL (err u118))
+
+(define-data-var challenge-pool uint u0)
+(define-data-var total-challenges uint u0)
+
 (define-data-var milestone-reward-pool uint u0)
 
 (define-map wallets
@@ -152,6 +163,7 @@
     )
     
     (var-set contract-balance (+ (var-get contract-balance) amount))
+    (update-challenge-progress tx-sender amount)
     (ok new-balance)
   )
 )
@@ -521,5 +533,188 @@
       periods-until-break: (if (<= periods-since-last u1) u0 u0),
       total-streak-value: (get total-streak-deposits streak-info)
     }
+  )
+)
+
+
+(define-map challenges
+  { challenge-id: uint }
+  {
+    name: (string-ascii 30),
+    description: (string-ascii 100),
+    duration-blocks: uint,
+    min-deposit-amount: uint,
+    required-deposits: uint,
+    reward-multiplier: uint,
+    max-participants: uint,
+    current-participants: uint,
+    created-block: uint,
+    is-active: bool
+  }
+)
+
+(define-map user-challenges
+  { owner: principal, challenge-id: uint }
+  {
+    joined-block: uint,
+    deposits-made: uint,
+    total-deposited: uint,
+    completed: bool,
+    reward-claimed: bool
+  }
+)
+
+(define-public (create-challenge (name (string-ascii 30)) (description (string-ascii 100)) 
+                               (duration-blocks uint) (min-deposit uint) (required-deposits uint) 
+                               (reward-multiplier uint) (max-participants uint))
+  (let ((challenge-id (var-get total-challenges)))
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-UNAUTHORIZED)
+    (asserts! (> duration-blocks u0) ERR-INVALID-AMOUNT)
+    (asserts! (> required-deposits u0) ERR-INVALID-AMOUNT)
+    
+    (map-set challenges
+      { challenge-id: challenge-id }
+      {
+        name: name,
+        description: description,
+        duration-blocks: duration-blocks,
+        min-deposit-amount: min-deposit,
+        required-deposits: required-deposits,
+        reward-multiplier: reward-multiplier,
+        max-participants: max-participants,
+        current-participants: u0,
+        created-block: stacks-block-height,
+        is-active: true
+      }
+    )
+    
+    (var-set total-challenges (+ challenge-id u1))
+    (ok challenge-id)
+  )
+)
+
+(define-public (join-challenge (challenge-id uint))
+  (let (
+    (challenge (unwrap! (map-get? challenges { challenge-id: challenge-id }) ERR-CHALLENGE-NOT-FOUND))
+    (wallet (get-wallet-info tx-sender))
+    (existing-participation (map-get? user-challenges { owner: tx-sender, challenge-id: challenge-id }))
+  )
+    (asserts! (> (get goal-amount wallet) u0) ERR-NOT-FOUND)
+    (asserts! (get is-active challenge) ERR-CHALLENGE-EXPIRED)
+    (asserts! (is-none existing-participation) ERR-CHALLENGE-ALREADY-JOINED)
+    (asserts! (< (get current-participants challenge) (get max-participants challenge)) ERR-CHALLENGE-EXPIRED)
+    
+    (map-set user-challenges
+      { owner: tx-sender, challenge-id: challenge-id }
+      {
+        joined-block: stacks-block-height,
+        deposits-made: u0,
+        total-deposited: u0,
+        completed: false,
+        reward-claimed: false
+      }
+    )
+    
+    (map-set challenges
+      { challenge-id: challenge-id }
+      (merge challenge { current-participants: (+ (get current-participants challenge) u1) })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-private (update-challenge-progress (owner principal) (deposit-amount uint))
+  (let ((current-challenges (list u0 u1 u2 u3 u4)))
+    (fold check-and-update-challenge current-challenges { owner: owner, amount: deposit-amount })
+  )
+)
+
+
+(define-private (check-and-update-challenge (challenge-id uint) (data { owner: principal, amount: uint }))
+  (match (map-get? user-challenges { owner: (get owner data), challenge-id: challenge-id })
+    user-challenge
+    (match (map-get? challenges { challenge-id: challenge-id })
+      challenge
+      (if (and (get is-active challenge) (not (get completed user-challenge)))
+        (let (
+          (new-deposits (+ (get deposits-made user-challenge) u1))
+          (new-total (+ (get total-deposited user-challenge) (get amount data)))
+          (challenge-completed (>= new-deposits (get required-deposits challenge)))
+        )
+          (if (>= (get amount data) (get min-deposit-amount challenge))
+            (begin
+              (map-set user-challenges
+                { owner: (get owner data), challenge-id: challenge-id }
+                (merge user-challenge {
+                  deposits-made: new-deposits,
+                  total-deposited: new-total,
+                  completed: challenge-completed
+                })
+              )
+              data
+            )
+            data
+          )
+        )
+        data
+      )
+      data
+    )
+    data
+  )
+)
+
+
+
+(define-public (claim-challenge-reward (challenge-id uint))
+  (let (
+    (challenge (unwrap! (map-get? challenges { challenge-id: challenge-id }) ERR-CHALLENGE-NOT-FOUND))
+    (user-challenge (unwrap! (map-get? user-challenges { owner: tx-sender, challenge-id: challenge-id }) ERR-CHALLENGE-NOT-JOINED))
+    (reward-amount (/ (* (get total-deposited user-challenge) (get reward-multiplier challenge)) u100))
+  )
+    (asserts! (get completed user-challenge) ERR-CHALLENGE-NOT-COMPLETED)
+    (asserts! (not (get reward-claimed user-challenge)) ERR-MILESTONE-CLAIMED)
+    (asserts! (>= (var-get challenge-pool) reward-amount) ERR-INSUFFICIENT-CHALLENGE-POOL)
+    
+    (try! (as-contract (stx-transfer? reward-amount tx-sender tx-sender)))
+    
+    (map-set user-challenges
+      { owner: tx-sender, challenge-id: challenge-id }
+      (merge user-challenge { reward-claimed: true })
+    )
+    
+    (var-set challenge-pool (- (var-get challenge-pool) reward-amount))
+    (ok reward-amount)
+  )
+)
+
+(define-read-only (get-challenge-info (challenge-id uint))
+  (map-get? challenges { challenge-id: challenge-id })
+)
+
+(define-read-only (get-user-challenge-progress (owner principal) (challenge-id uint))
+  (map-get? user-challenges { owner: owner, challenge-id: challenge-id })
+)
+
+(define-read-only (get-active-challenges)
+  (let ((challenge-ids (list u0 u1 u2 u3 u4)))
+    (filter is-challenge-active (map get-challenge-with-id challenge-ids))
+  )
+)
+
+(define-private (get-challenge-with-id (challenge-id uint))
+  (map-get? challenges { challenge-id: challenge-id })
+)
+
+(define-private (is-challenge-active (challenge (optional { name: (string-ascii 30), description: (string-ascii 100), duration-blocks: uint, min-deposit-amount: uint, required-deposits: uint, reward-multiplier: uint, max-participants: uint, current-participants: uint, created-block: uint, is-active: bool })))
+  (match challenge some-challenge (get is-active some-challenge) false)
+)
+
+(define-public (fund-challenge-pool (amount uint))
+  (begin
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set challenge-pool (+ (var-get challenge-pool) amount))
+    (ok true)
   )
 )
