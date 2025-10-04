@@ -42,6 +42,13 @@
 (define-constant ERR-CHALLENGE-EXPIRED (err u117))
 (define-constant ERR-INSUFFICIENT-CHALLENGE-POOL (err u118))
 
+(define-constant MIN-RECURRING-INTERVAL u144)
+(define-constant MAX-RECURRING-DEPOSITS u100)
+(define-constant ERR-INVALID-INTERVAL (err u119))
+(define-constant ERR-SCHEDULE-EXISTS (err u120))
+(define-constant ERR-SCHEDULE-PAUSED (err u121))
+(define-constant ERR-SCHEDULE-NOT-FOUND (err u122))
+
 (define-data-var challenge-pool uint u0)
 (define-data-var total-challenges uint u0)
 
@@ -716,5 +723,129 @@
     (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
     (var-set challenge-pool (+ (var-get challenge-pool) amount))
     (ok true)
+  )
+)
+
+
+(define-map recurring-schedules
+  { owner: principal }
+  {
+    deposit-amount: uint,
+    interval-blocks: uint,
+    next-deposit-block: uint,
+    total-recurring-deposits: uint,
+    is-active: bool,
+    created-block: uint
+  }
+)
+
+(define-private (get-schedule-info (owner principal))
+  (default-to
+    {
+      deposit-amount: u0,
+      interval-blocks: u0,
+      next-deposit-block: u0,
+      total-recurring-deposits: u0,
+      is-active: false,
+      created-block: u0
+    }
+    (map-get? recurring-schedules { owner: owner })
+  )
+)
+
+(define-public (create-recurring-deposit (deposit-amount uint) (interval-blocks uint))
+  (let (
+    (wallet (get-wallet-info tx-sender))
+    (existing-schedule (get-schedule-info tx-sender))
+    (current-block stacks-block-height)
+  )
+    (asserts! (> (get goal-amount wallet) u0) ERR-NOT-FOUND)
+    (asserts! (>= deposit-amount MIN-DEPOSIT-AMOUNT) ERR-INVALID-AMOUNT)
+    (asserts! (>= interval-blocks MIN-RECURRING-INTERVAL) ERR-INVALID-INTERVAL)
+    (asserts! (is-eq (get deposit-amount existing-schedule) u0) ERR-SCHEDULE-EXISTS)
+    
+    (map-set recurring-schedules
+      { owner: tx-sender }
+      {
+        deposit-amount: deposit-amount,
+        interval-blocks: interval-blocks,
+        next-deposit-block: (+ current-block interval-blocks),
+        total-recurring-deposits: u0,
+        is-active: true,
+        created-block: current-block
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (execute-recurring-deposit)
+  (let (
+    (schedule (get-schedule-info tx-sender))
+    (current-block stacks-block-height)
+    (wallet (get-wallet-info tx-sender))
+  )
+    (asserts! (> (get deposit-amount schedule) u0) ERR-SCHEDULE-NOT-FOUND)
+    (asserts! (get is-active schedule) ERR-SCHEDULE-PAUSED)
+    (asserts! (>= current-block (get next-deposit-block schedule)) ERR-WITHDRAWAL-LOCKED)
+    (asserts! (< (get total-recurring-deposits schedule) MAX-RECURRING-DEPOSITS) ERR-INVALID-AMOUNT)
+    
+    (try! (deposit (get deposit-amount schedule)))
+    
+    (map-set recurring-schedules
+      { owner: tx-sender }
+      (merge schedule {
+        next-deposit-block: (+ current-block (get interval-blocks schedule)),
+        total-recurring-deposits: (+ (get total-recurring-deposits schedule) u1)
+      })
+    )
+    (ok (get deposit-amount schedule))
+  )
+)
+
+(define-public (pause-recurring-deposit)
+  (let ((schedule (get-schedule-info tx-sender)))
+    (asserts! (> (get deposit-amount schedule) u0) ERR-SCHEDULE-NOT-FOUND)
+    (asserts! (get is-active schedule) ERR-SCHEDULE-PAUSED)
+    
+    (map-set recurring-schedules
+      { owner: tx-sender }
+      (merge schedule { is-active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-public (resume-recurring-deposit)
+  (let (
+    (schedule (get-schedule-info tx-sender))
+    (current-block stacks-block-height)
+  )
+    (asserts! (> (get deposit-amount schedule) u0) ERR-SCHEDULE-NOT-FOUND)
+    (asserts! (not (get is-active schedule)) ERR-SCHEDULE-EXISTS)
+    
+    (map-set recurring-schedules
+      { owner: tx-sender }
+      (merge schedule {
+        is-active: true,
+        next-deposit-block: (+ current-block (get interval-blocks schedule))
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-recurring-schedule (owner principal))
+  (let (
+    (schedule (get-schedule-info owner))
+    (current-block stacks-block-height)
+  )
+    {
+      schedule: schedule,
+      is-due: (and (get is-active schedule) (>= current-block (get next-deposit-block schedule))),
+      blocks-until-next: (if (>= current-block (get next-deposit-block schedule))
+                          u0
+                          (- (get next-deposit-block schedule) current-block))
+    }
   )
 )
