@@ -49,6 +49,16 @@
 (define-constant ERR-SCHEDULE-PAUSED (err u121))
 (define-constant ERR-SCHEDULE-NOT-FOUND (err u122))
 
+(define-constant ERR-BUDDY-REQUEST-EXISTS (err u123))
+(define-constant ERR-BUDDY-ALREADY-PARTNERED (err u124))
+(define-constant ERR-BUDDY-REQUEST-NOT-FOUND (err u125))
+(define-constant ERR-BUDDY-GOALS-NOT-REACHED (err u126))
+(define-constant ERR-BUDDY-REWARD-CLAIMED (err u127))
+(define-constant ERR-CANNOT-BUDDY-SELF (err u128))
+(define-constant BUDDY-REWARD-RATE u15)
+
+(define-data-var buddy-reward-pool uint u0)
+
 (define-data-var challenge-pool uint u0)
 (define-data-var total-challenges uint u0)
 
@@ -847,5 +857,170 @@
                           u0
                           (- (get next-deposit-block schedule) current-block))
     }
+  )
+)
+
+(define-map buddy-partnerships
+  { partner-a: principal, partner-b: principal }
+  {
+    partnership-block: uint,
+    both-goals-reached: bool,
+    reward-claimed-a: bool,
+    reward-claimed-b: bool,
+    partnership-active: bool
+  }
+)
+
+(define-map buddy-stats
+  { user: principal }
+  {
+    current-buddy: (optional principal),
+    total-partnerships: uint,
+    successful-partnerships: uint,
+    pending-request-from: (optional principal),
+    pending-request-to: (optional principal)
+  }
+)
+
+(define-private (get-buddy-stats (user principal))
+  (default-to
+    {
+      current-buddy: none,
+      total-partnerships: u0,
+      successful-partnerships: u0,
+      pending-request-from: none,
+      pending-request-to: none
+    }
+    (map-get? buddy-stats { user: user })
+  )
+)
+
+(define-public (send-buddy-request (buddy principal))
+  (let (
+    (sender-stats (get-buddy-stats tx-sender))
+    (buddy-stats-data (get-buddy-stats buddy))
+    (sender-wallet (get-wallet-info tx-sender))
+  )
+    (asserts! (not (is-eq tx-sender buddy)) ERR-CANNOT-BUDDY-SELF)
+    (asserts! (> (get goal-amount sender-wallet) u0) ERR-NOT-FOUND)
+    (asserts! (is-none (get current-buddy sender-stats)) ERR-BUDDY-ALREADY-PARTNERED)
+    (asserts! (is-none (get pending-request-to sender-stats)) ERR-BUDDY-REQUEST-EXISTS)
+    
+    (map-set buddy-stats { user: tx-sender } (merge sender-stats { pending-request-to: (some buddy) }))
+    (map-set buddy-stats { user: buddy } (merge buddy-stats-data { pending-request-from: (some tx-sender) }))
+    (ok true)
+  )
+)
+
+(define-public (accept-buddy-request (requester principal))
+  (let (
+    (acceptor-stats (get-buddy-stats tx-sender))
+    (requester-stats (get-buddy-stats requester))
+  )
+    (asserts! (is-eq (get pending-request-from acceptor-stats) (some requester)) ERR-BUDDY-REQUEST-NOT-FOUND)
+    (asserts! (is-none (get current-buddy acceptor-stats)) ERR-BUDDY-ALREADY-PARTNERED)
+    
+    (map-set buddy-partnerships
+      { partner-a: requester, partner-b: tx-sender }
+      {
+        partnership-block: stacks-block-height,
+        both-goals-reached: false,
+        reward-claimed-a: false,
+        reward-claimed-b: false,
+        partnership-active: true
+      }
+    )
+    
+    (map-set buddy-stats { user: tx-sender }
+      (merge acceptor-stats {
+        current-buddy: (some requester),
+        pending-request-from: none,
+        total-partnerships: (+ (get total-partnerships acceptor-stats) u1)
+      })
+    )
+    (map-set buddy-stats { user: requester }
+      (merge requester-stats {
+        current-buddy: (some tx-sender),
+        pending-request-to: none,
+        total-partnerships: (+ (get total-partnerships requester-stats) u1)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (end-buddy-partnership)
+  (let (
+    (user-stats (get-buddy-stats tx-sender))
+    (buddy (unwrap! (get current-buddy user-stats) ERR-BUDDY-REQUEST-NOT-FOUND))
+    (buddy-stats-data (get-buddy-stats buddy))
+  )
+    (map-set buddy-stats { user: tx-sender } (merge user-stats { current-buddy: none }))
+    (map-set buddy-stats { user: buddy } (merge buddy-stats-data { current-buddy: none }))
+    (ok true)
+  )
+)
+
+(define-public (claim-buddy-reward)
+  (let (
+    (user-stats (get-buddy-stats tx-sender))
+    (buddy (unwrap! (get current-buddy user-stats) ERR-BUDDY-REQUEST-NOT-FOUND))
+    (partnership-opt (map-get? buddy-partnerships { partner-a: buddy, partner-b: tx-sender }))
+    (partnership-rev (map-get? buddy-partnerships { partner-a: tx-sender, partner-b: buddy }))
+    (partnership (unwrap! (if (is-some partnership-opt) partnership-opt partnership-rev) ERR-BUDDY-REQUEST-NOT-FOUND))
+    (user-wallet (get-wallet-info tx-sender))
+    (buddy-wallet (get-wallet-info buddy))
+    (both-reached (and (>= (get balance user-wallet) (get goal-amount user-wallet))
+                      (>= (get balance buddy-wallet) (get goal-amount buddy-wallet))))
+    (reward (/ (* (get goal-amount user-wallet) BUDDY-REWARD-RATE) u100))
+  )
+    (asserts! both-reached ERR-BUDDY-GOALS-NOT-REACHED)
+    (asserts! (>= (var-get buddy-reward-pool) reward) ERR-INSUFFICIENT-REWARD-POOL)
+    
+    (try! (as-contract (stx-transfer? reward tx-sender tx-sender)))
+    (var-set buddy-reward-pool (- (var-get buddy-reward-pool) reward))
+    
+    (map-set buddy-stats { user: tx-sender }
+      (merge user-stats { successful-partnerships: (+ (get successful-partnerships user-stats) u1) })
+    )
+    (ok reward)
+  )
+)
+
+(define-read-only (get-buddy-info (user principal))
+  (get-buddy-stats user)
+)
+
+(define-read-only (get-buddy-progress (user principal))
+  (let (
+    (user-stats (get-buddy-stats user))
+    (user-wallet (get-wallet-info user))
+    (buddy-opt (get current-buddy user-stats))
+  )
+    (match buddy-opt
+      buddy-principal
+      (let ((buddy-wallet (get-wallet-info buddy-principal)))
+        {
+          has-buddy: true,
+          user-progress: (if (> (get goal-amount user-wallet) u0)
+                           (/ (* (get balance user-wallet) u100) (get goal-amount user-wallet))
+                           u0),
+          buddy-progress: (if (> (get goal-amount buddy-wallet) u0)
+                            (/ (* (get balance buddy-wallet) u100) (get goal-amount buddy-wallet))
+                            u0),
+          both-ready: (and (>= (get balance user-wallet) (get goal-amount user-wallet))
+                          (>= (get balance buddy-wallet) (get goal-amount buddy-wallet)))
+        }
+      )
+      { has-buddy: false, user-progress: u0, buddy-progress: u0, both-ready: false }
+    )
+  )
+)
+
+(define-public (fund-buddy-pool (amount uint))
+  (begin
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set buddy-reward-pool (+ (var-get buddy-reward-pool) amount))
+    (ok true)
   )
 )
